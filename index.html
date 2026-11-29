@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.hasAttribute('download') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => setTimeout(() => {
+          if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+          for (const el of document.querySelectorAll('body *')) {
+            if (el.getBoundingClientRect().height > 0) return;
+          }
+          if (document.body?.innerText.trim()) return;
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || event.reason) }, '*');
+        }, 1000));
+
+        try {
+          (() => {
+            const l=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:i,navigator:s}=t,o="userAgentData"in s,v=o?/^(about|blob):/:/^(?!https?:|data:)/,c=a=>{const{canIntercept:f,destination:u,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(u.url)||(a.preventDefault(),!i.hasFocus()||!o&&i.activeElement?.matches(":read-write")))return;const e=new l(u.url),r=new l(i.baseURI);e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):o&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up. In its own function, so that its names stay local.
+        (() => {
+          function forwardConsole(o,t){const e=String,i=n=>{try{return e(n??"")}catch{return"[object Object]"}},c=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[n,s]of c){const f=o[n];o[n]=(...r)=>{f.apply(o,r),t(s+r.map(i).join(" "))}}}
+          forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+        })();
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=true;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push({x:r.left,y:r.top,w:r.width,h:r.height});}}return out;}function reportTextSel(full){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:{x:br.left,y:br.top,w:br.width,h:br.height},lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover={x:r.left,y:r.top,w:r.width,h:r.height};}}port.postMessage({type:"cursor",x:cursorX,y:cursorY,hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function onMouseMove(ev){if(!mode||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function onMouseLeave(){if(!mode||!port)return;cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onClick(ev){if(!port)return;if(!mode){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:ev.clientX,clientY:ev.clientY,rectLeft:rect.left,rectTop:rect.top,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=selected.getBoundingClientRect();port.postMessage({type:"selRect",left:sr.left,top:sr.top,w:sr.width,h:sr.height,found:(sr.width>0||sr.height>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:r.left+p.pinX*r.width,y:r.top+p.pinY*r.height,found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,});}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"ca59e6f7-c34c-45b7-aae5-3dbbcd6ef91f"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mouseup",onSelCommit,true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var t=ev.composedPath?ev.composedPath()[0]:ev.target;var editable=!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if(mode&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#000000">
+<meta name="description" content="Aravind — Computer Science student, builder and visual storyteller.">
+<title>Aravind | Portfolio</title>
+<style>
+:root{--bg:#080c0a;--panel:#101713;--text:#edf5ef;--muted:#9aaba0;--accent:#b7ff4a;--line:#26352b}
+*{box-sizing:border-box}[hidden]{display:none!important}html{scroll-behavior:smooth}
+body{margin:0;background:radial-gradient(ellipse at 80% -10%,#1d3523 0,transparent 34%),var(--bg);color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.6;overflow-wrap:anywhere}
+a{color:inherit;text-decoration:none}button,input,textarea,select{font:inherit}button{cursor:pointer;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.wrap{width:min(1120px,100% - 32px);margin:auto}
+header{position:sticky;top:0;z-index:20;background:#080c0aee;backdrop-filter:blur(16px);border-bottom:1px solid #ffffff0c}
+.nav{height:68px;display:flex;align-items:center;justify-content:space-between;gap:12px}.brand{font-weight:850;letter-spacing:-.5px;text-transform:uppercase}.brand i,h1 em{color:var(--accent);font-style:normal}
+nav{display:flex;gap:22px;color:var(--muted);font-size:.9rem}nav a:hover{color:var(--accent)}
+.menu{display:none;background:none;border:1px solid var(--line);border-radius:10px;padding:7px 12px}
+.small{border:1px solid #405345;background:#152019;color:var(--accent);border-radius:999px;padding:8px 14px;font-size:.82rem;font-weight:700}
+.btn{display:inline-flex;padding:12px 19px;border-radius:999px;border:1px solid var(--line);background:none;font-weight:750;font-size:.9rem}.btn.primary{background:var(--accent);color:#10170d;border-color:var(--accent)}
+.hero{display:grid;grid-template-columns:1.2fr .8fr;align-items:center;gap:45px;padding:85px 0 70px}
+.eyebrow{color:var(--accent);text-transform:uppercase;letter-spacing:2px;font-size:.73rem;font-weight:800}
+h1{font-size:clamp(3.2rem,8vw,6.5rem);line-height:1;letter-spacing:-.07em;margin:18px 0}
+.muted{color:var(--muted)}.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}
+.photo{border:1px solid #354b39;border-radius:30px;background:linear-gradient(145deg,#1b2b20,#101713 65%);min-height:360px;display:grid;place-items:center;overflow:hidden}
+.photo img{width:100%;height:100%;max-height:480px;object-fit:cover}
+.orb{width:140px;height:140px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff,var(--accent) 35%,#1c2e18 75%);box-shadow:0 0 0 30px #b7ff4a0a,0 0 0 65px #b7ff4a07}
+section{padding:65px 0;scroll-margin-top:60px}h2{font-size:clamp(2rem,4vw,3rem);letter-spacing:-.05em;line-height:1.15;margin:4px 0 24px}h3{margin:6px 0;font-size:1.1rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr));gap:16px}
+.card{background:linear-gradient(145deg,#121a15,#0e1410);border:1px solid var(--line);border-radius:20px;padding:22px}.card p{margin:6px 0;color:var(--muted);font-size:.93rem}
+.link{color:var(--accent);font-size:.86rem;font-weight:700;display:inline-block;margin-top:8px}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.pill{border:1px solid #344638;border-radius:999px;padding:6px 12px;font-size:.82rem}
+.empty{border:1px dashed #405345;border-radius:18px;padding:34px 18px;text-align:center;color:var(--muted);grid-column:1/-1}
+.toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.tabs{display:flex;gap:7px;overflow-x:auto;max-width:100%;padding:3px}
+.tab{white-space:nowrap;border:1px solid var(--line);background:none;border-radius:999px;padding:8px 15px;font-size:.84rem;color:var(--muted)}.tab[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#10170d;font-weight:750}
+.gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.tile{position:relative;aspect-ratio:4/5;border:0;padding:0;border-radius:10px;overflow:hidden;background:var(--panel)}
+.tile img,.tile video{width:100%;height:100%;object-fit:cover;display:block;transition:transform .45s}.tile:hover img{transform:scale(1.04)}
+.tile span{position:absolute;left:0;right:0;bottom:0;padding:28px 10px 8px;text-align:left;font-size:.8rem;background:linear-gradient(transparent,#000c);color:#fff}
+.tile b{position:absolute;top:8px;right:8px;background:#000a;border-radius:99px;padding:1px 9px;font-size:.75rem;color:#fff}
+.gallery.masonry{display:block;columns:3;column-gap:8px}.masonry .tile{display:block;width:100%;aspect-ratio:auto;margin-bottom:8px;break-inside:avoid}.masonry .tile img,.masonry .tile video{height:auto;min-height:80px}
+dialog{border:1px solid #405345;border-radius:20px;background:var(--panel);color:var(--text);padding:0;width:min(680px,100% - 20px);max-height:92vh}dialog::backdrop{background:#000c}
+#viewer{width:100vw;max-width:100vw;height:100vh;height:100dvh;max-height:100dvh;border:0;border-radius:0;background:#030504}
+.view{height:100%;display:flex;flex-direction:column;padding:12px;gap:10px}.viewbar{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}.stage img,.stage video{max-width:100%;max-height:100%;object-fit:contain}
+.ehead,.efoot{position:sticky;z-index:2;background:var(--panel);padding:12px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.ehead{top:0;border-bottom:1px solid var(--line)}.efoot{bottom:0;border-top:1px solid var(--line);justify-content:flex-end}
+#panel{padding:16px;display:grid;gap:12px}
+label{font-size:.82rem;color:#b8c7bb;display:block}input:not([type=checkbox]),textarea,select{width:100%;background:#080e0a;color:var(--text);border:1px solid #344638;border-radius:10px;padding:10px;margin-top:4px;font-size:16px}textarea{min-height:80px;resize:vertical}
+fieldset{border:1px solid var(--line);border-radius:14px;display:grid;gap:10px;margin:0;padding:12px;min-width:0}fieldset img,fieldset video{width:90px;height:90px;object-fit:cover;border-radius:8px}
+.acts{display:flex;gap:7px;flex-wrap:wrap}.note{font-size:.78rem;color:var(--muted);margin:0}
+footer{border-top:1px solid #ffffff12;padding:28px 0;color:var(--muted);font-size:.83rem}
+@media(max-width:800px){.hero{grid-template-columns:1fr;padding:55px 0}.photo{min-height:270px}.gallery{grid-template-columns:repeat(2,1fr)}.gallery.masonry{columns:2}
+.menu{display:block}nav{display:none;position:absolute;top:68px;left:0;right:0;background:#0b100d;padding:18px 22px;flex-direction:column;border-bottom:1px solid var(--line)}nav.open{display:flex}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+
+/* black liquid glass */
+:root{--bg:#000;--panel:#0b0c10;--text:#f5f7fb;--muted:#a9afbd;--line:#ffffff1f;
+ --glass:linear-gradient(135deg,#ffffff17,#ffffff06 45%,#ffffff0d);
+ --edge:inset 0 1px 0 #ffffff40,inset 0 -1px 0 #ffffff12,0 20px 50px #0009}
+body{background:#000}
+.liquid{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none}
+.liquid i{position:absolute;width:55vmax;height:55vmax;border-radius:50%;filter:blur(70px);opacity:.34;animation:drift 22s ease-in-out infinite alternate}
+.liquid i:nth-child(1){background:#2f5bff;top:-22vmax;left:-14vmax}
+.liquid i:nth-child(2){background:#7b2fd6;right:-20vmax;top:22vh;animation-duration:28s;animation-delay:-9s}
+.liquid i:nth-child(3){background:#0b8f9c;bottom:-28vmax;left:22vw;animation-duration:34s;animation-delay:-17s}
+@keyframes drift{50%{transform:translate(12vw,9vh) scale(1.18)}100%{transform:translate(-8vw,14vh) scale(.88)}}
+header{top:10px;background:none;border:0;backdrop-filter:none;-webkit-backdrop-filter:none}
+.nav{height:62px;padding:0 10px 0 20px;border-radius:99px;position:relative}
+.nav,.card,.photo,.small,.btn,.tab,.pill,.menu,.empty,dialog,nav.open{background:var(--glass);border:1px solid var(--line);box-shadow:var(--edge)}
+.nav,.card,.photo,dialog,.btn{-webkit-backdrop-filter:blur(22px) saturate(180%);backdrop-filter:blur(22px) saturate(180%)}
+.brand{text-transform:none}.brand i,h1 em{color:var(--accent)}
+.small,.pill,.tab{box-shadow:inset 0 1px 0 #ffffff30}
+.small{color:var(--text)}
+.btn,.small,.tab,.menu{transition:transform .35s cubic-bezier(.3,1.8,.5,1),background-color .2s}
+.btn:hover,.small:hover,.tab:hover{transform:translateY(-2px)}
+.btn:active,.small:active,.tab:active,.menu:active{transform:scale(.93)}
+.btn.primary,.tab[aria-pressed=true]{background:linear-gradient(180deg,#fff,var(--accent));color:#05070c;border-color:#fff8}
+nav{gap:4px}nav a{padding:6px 12px;border-radius:99px;transition:background .25s,color .25s}
+nav a:hover{color:#fff}nav a.active{color:#fff;background:#ffffff1a;box-shadow:inset 0 1px 0 #ffffff40}
+.eyebrow{text-transform:none;letter-spacing:0;font-size:.9rem;font-weight:600}
+section>.wrap>.eyebrow{display:none}
+.card,.photo{position:relative;border-radius:28px}
+.card::after,.photo::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;opacity:0;transition:opacity .3s;
+ background:radial-gradient(260px circle at var(--x,50%) var(--y,0%),#ffffff1f,transparent 65%)}
+.card:hover::after,.photo:hover::after{opacity:1}
+.photo img{position:absolute;inset:0;max-height:none}
+.orb{width:210px;height:210px;box-shadow:inset 18px 18px 40px #ffffff55,inset -22px -26px 50px #000a,0 30px 70px #0008;
+ background:radial-gradient(circle at 30% 24%,#fff 0 3%,transparent 22%),linear-gradient(140deg,#ffffff30,color-mix(in srgb,var(--accent) 35%,transparent) 55%,#7b2fd655);
+ animation:morph 11s ease-in-out infinite}
+@keyframes morph{0%,100%{border-radius:58% 42% 38% 62%/52% 44% 56% 48%}33%{border-radius:40% 60% 62% 38%/40% 62% 38% 60%;transform:rotate(25deg) scale(1.05)}66%{border-radius:55% 45% 46% 54%/65% 38% 62% 35%;transform:rotate(-18deg) scale(.95)}}
+dialog{background:#0b0c11e8}#viewer{background:#000;border:0;box-shadow:none}
+.ehead,.efoot{background:#101116}
+fieldset{border-radius:18px;background:#ffffff05}
+input:not([type=checkbox]),textarea,select{background:#0006}
+select option{background:#101116}
+input:not([type=checkbox]),textarea,select{border-color:#ffffff2b}input[type=color]:not([type=checkbox]){height:46px;padding:5px;cursor:pointer}
+.facts{margin:10px 0 0;font-size:.88rem}.facts div{display:flex;gap:6px;flex-wrap:wrap}.facts dt{color:var(--muted)}.facts dt::after{content:":"}.facts dd{margin:0}.facts a{color:var(--accent);text-decoration:underline}
+.extra{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end}.card p{white-space:pre-line}
+footer{border-color:var(--line)}
+@media(max-width:900px){.menu{display:block}nav{display:none;position:absolute;top:70px;left:0;right:0;padding:14px;flex-direction:column;border-radius:24px;background:#0b0c11!important;border-bottom:1px solid var(--line)}nav.open{display:flex}}
+@media(max-width:500px){.extra{grid-template-columns:1fr}.efoot .btn{padding:9px 13px}}
+@media(prefers-reduced-motion:reduce){.liquid i,.orb{animation:none}}
+.xp{display:grid;gap:16px;max-width:760px}.xp h4{margin:0;font-size:1rem;line-height:1.4}.xp .card p{margin:0}
+.timeline{list-style:none;margin:18px 0 0;padding:0}.timeline li{position:relative;padding:0 0 26px 28px;font-size:.93rem}.timeline li:last-child{padding-bottom:0}
+.timeline li::before{content:"";position:absolute;left:0;top:6px;width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.timeline li:not(:last-child)::after{content:"";position:absolute;left:4px;top:22px;bottom:0;width:2px;background:var(--line)}
+.now{font-size:.72rem;font-weight:600;border:1px solid var(--line);border-radius:99px;padding:2px 9px;margin-left:6px;background:#ffffff14;white-space:nowrap}
+.used{margin-top:10px;font-weight:600;font-size:.86rem}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<noscript><p style="padding:20px">Turn on JavaScript, or open this file in a web browser such as Chrome, to see the portfolio.</p></noscript>
+<div class="liquid" aria-hidden="true"><i></i><i></i><i></i></div>
+<header><div class="wrap nav"><a class="brand" href="#home" id="brand"></a><nav id="nav"></nav><div class="acts"><button class="small" id="editBtn" hidden="">✎ Edit site</button><button class="menu" id="menu" aria-label="Menu">☰</button></div></div></header>
+<main id="main"></main>
+<footer><div class="wrap" id="foot"></div></footer>
+
+<dialog id="viewer" aria-label="Gallery viewer"><div class="view"><div class="viewbar"><span id="count" class="muted"></span><button class="small" data-v="close">✕ Close</button></div><div class="stage" id="stage"></div><div class="viewbar"><button class="small" data-v="prev">← Prev</button><span id="caption"></span><button class="small" data-v="next">Next →</button></div></div></dialog>
+
+<dialog id="editor" aria-label="Site editor"><div class="ehead"><div class="tabs" id="etabs"></div></div><div id="panel"></div><div class="efoot"><span class="note" id="status" style="margin-right:auto">Changes save automatically</span><button class="btn" id="publish">⬇ Download for publishing</button><button class="btn primary" id="done">Done</button></div></dialog>
+<input type="file" id="files" accept="image/*,video/*" multiple="" hidden="">
+<input type="file" id="portrait" accept="image/*" hidden="">
+<input type="file" id="backupFile" accept=".json,application/json" hidden="">
+
+<script type="application/json" id="seed">{"profile":{"name":"Aravind.s","role":"Computer Science Engineering Student","headline":"Ideas into","highlight":"reality.","intro":"Hi, I'm Aravind.S — a Computer Science student at Mohandas College of Engineering and Technology. I'm learning, building, and exploring technology and visual storytelling.","portrait":"","accent":"#cfe0ff","extra":[{"label":"","value":""}]},"sections":{"about":{"on":true,"label":"About","title":"About me"},"skills":{"on":true,"label":"Skills","title":"Skills & interests"},"projects":{"on":true,"label":"Projects","title":"Projects"},"certificates":{"on":true,"label":"Certificates","title":"Certificates"},"gallery":{"on":true,"label":"Gallery","title":"Behind the lens"},"contact":{"on":true,"label":"Contact","title":"Have an idea? Let's talk."},"experience":{"on":true,"label":"Experience","title":"Experience"}},"about":{"title":"Learning by building","text":"I am interested in technology, creative problem-solving, and making things that people enjoy using. This portfolio is where I share my learning journey and creative work."},"education":[{"title":"Mohandas College of Engineering and Technology","detail":"Computer Science and Engineering · 2025–29"},{"title":"St. Joseph Higher Secondary School","detail":"Higher Secondary Education"}],"skills":[{"title":"Technical toolkit","items":"C Programming, Java, HTML & CSS, JavaScript, Git & GitHub, Problem Solving, UI / UX"},{"title":"Creative interests","items":"Photography, Videography, Video Editing, Visual Storytelling"}],"projects":[{"title":"Snaps of Engineering","description":"A photography project featured on WallMag.","tech":"Photography","url":"https://wallmag.io/projects/snaps-of-engineering"}],"certificates":[],"albums":"Photography, Videography","gallery":[],"contact":{"message":"Open to learning, collaboration, and new opportunities.","email":"Aravind.cietmcet@gmail.com","otherEmails":"Aravind032006@gmail.com, Aravind200614work@gmail.com","linkedin":"https://tinyurl.com/Aravind2006linkedin","instagram":"https://www.instagram.com/ara.w_ind/","github":"https://github.com/Aravind032006","extra":[]},"custom":{},"order":["about","experience","skills","projects","certificates","gallery","contact"],"experience":[{"company":"Gravity | IEDC–MCET","total":"1 yr 3 mos","title":"Branding & Marketing Officer","type":"Full-time","dates":"Mar 2026 – Present · 9 mos","location":"","skills":"Marketing, Online Content and +66 skills"},{"company":"Gravity | IEDC–MCET","total":"","title":"Marketing Officer","type":"Full-time","dates":"Jan 2026 – Mar 2026 · 3 mos","location":"","skills":"Marketing, Online Content and +58 skills"},{"company":"Gravity | IEDC–MCET","total":"","title":"Trainee","type":"Apprenticeship","dates":"Sep 2025 – Jan 2026 · 5 mos","location":"Trivandrum, Kerala, India · Hybrid","skills":"Marketing, Online Content and +60 skills"}]}</script>
+<script>
+const PRISTINE='<!DOCTYPE html>\n'+document.documentElement.outerHTML;
+const $=s=>document.querySelector(s);
+const SEED=JSON.parse($('#seed').textContent);
+const canEdit=!SEED||location.hash==='#edit'||new URLSearchParams(location.search).has('edit');
+const KEY='aravindPortfolioV2';
+
+const DEFAULTS={
+ profile:{name:'Aravind',role:'Computer Science Student',headline:'Ideas into',highlight:'reality.',intro:"Hi, I'm Aravind — a Computer Science student at Mohandas College of Engineering and Technology. I'm learning, building, and exploring technology and visual storytelling.",portrait:'',accent:'#cfe0ff',extra:[]},
+ sections:{about:{on:true,label:'About',title:'About me'},experience:{on:true,label:'Experience',title:'Experience'},skills:{on:true,label:'Skills',title:'Skills & interests'},projects:{on:true,label:'Projects',title:'Projects'},certificates:{on:true,label:'Certificates',title:'Certificates'},gallery:{on:true,label:'Gallery',title:'Behind the lens'},contact:{on:true,label:'Contact',title:"Have an idea? Let's talk."}},
+ about:{title:'Learning by building',text:'I am interested in technology, creative problem-solving, and making things that people enjoy using. This portfolio is where I share my learning journey and creative work.'},
+ experience:[{company:'Gravity | IEDC–MCET',total:'1 yr 3 mos',title:'Branding & Marketing Officer',type:'Full-time',dates:'Mar 2026 – Present · 9 mos',location:'',skills:'Marketing, Online Content and +66 skills'},{company:'Gravity | IEDC–MCET',total:'',title:'Marketing Officer',type:'Full-time',dates:'Jan 2026 – Mar 2026 · 3 mos',location:'',skills:'Marketing, Online Content and +58 skills'},{company:'Gravity | IEDC–MCET',total:'',title:'Trainee',type:'Apprenticeship',dates:'Sep 2025 – Jan 2026 · 5 mos',location:'Trivandrum, Kerala, India · Hybrid',skills:'Marketing, Online Content and +60 skills'}],
+ education:[{title:'Mohandas College of Engineering and Technology',detail:'Computer Science and Engineering · 2025–29'},{title:'St. Joseph Higher Secondary School',detail:'Higher Secondary Education'}],
+ skills:[{title:'Technical toolkit',items:'C Programming, Java, HTML & CSS, JavaScript, Git & GitHub, Problem Solving, UI / UX'},{title:'Creative interests',items:'Photography, Videography, Video Editing, Visual Storytelling'}],
+ projects:[{title:'Snaps of Engineering',description:'A photography project featured on WallMag.',tech:'Photography',url:'https://wallmag.io/projects/snaps-of-engineering'}],
+ certificates:[],
+ albums:'Photography, Videography',
+ gallery:[],
+ contact:{message:'Open to learning, collaboration, and new opportunities.',email:'Aravind.cietmcet@gmail.com',otherEmails:'Aravind032006@gmail.com, Aravind200614work@gmail.com',linkedin:'https://tinyurl.com/Aravind2006linkedin',instagram:'https://www.instagram.com/ara.w_ind/',github:'https://github.com/Aravind032006'}
+};
+
+function read(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}}
+const clone=o=>JSON.parse(JSON.stringify(o));
+
+/* bring across edits made in the previous version of this site */
+function fromOld(){
+ const s=clone(DEFAULTS),o=read('aravindSiteData'),p=read('portfolioProjects'),c=read('portfolioCertificates');
+ if(o){
+  for(const k of ['name','role','headline','highlight','intro'])if(o[k])s.profile[k]=o[k];
+  if(o.aboutTitle)s.about.title=o.aboutTitle;if(o.aboutText)s.about.text=o.aboutText;
+  if(o.college)s.education[0].title=o.college;
+  if(o.collegeMeta&&!o.collegeMeta.includes('Add your'))s.education[0].detail=o.collegeMeta;
+  if(o.school)s.education[1].title=o.school;if(o.schoolMeta)s.education[1].detail=o.schoolMeta;
+  if(o.skills)s.skills[0].items=o.skills;if(o.creative)s.skills[1].items=o.creative;
+  for(const k of ['email','linkedin','github'])if(o[k])s.contact[k]=o[k];
+  if(o.instagram&&o.instagram!=='https://www.instagram.com/')s.contact.instagram=o.instagram;
+  if(o.alternateEmails)s.contact.otherEmails=o.alternateEmails;
+  if(o.contactTitle)s.sections.contact.title=o.contactTitle;if(o.contactText)s.contact.message=o.contactText;
+ }
+ if(p)s.projects=p;if(c)s.certificates=c;
+ return s;
+}
+const draft=canEdit?read(KEY):null;
+let S=draft||(SEED?clone(SEED):fromOld());
+if(draft&&SEED){ /* restore embedded media that is not copied into the draft */
+ S.gallery.forEach(g=>{if(g.embedded){const m=SEED.gallery.find(x=>x.id===g.id);if(m)g.src=m.src}});
+ if(S.profile.portraitEmbedded)S.profile.portrait=SEED.profile.portrait;
+}
+const BUILTIN=['about','experience','skills','projects','certificates','gallery','contact'];
+const safeId=k=>/^x[0-9a-z]+$/.test(k);
+function upgrade(d){
+ if(!Array.isArray(d.experience))d.experience=clone(DEFAULTS.experience);
+ if(!d.sections.experience){d.sections.experience=clone(DEFAULTS.sections.experience);
+  const o=d.order||Object.keys(d.sections).filter(k=>k!=='experience');o.splice(o.indexOf('about')+1,0,'experience');d.order=o}
+ if(d.profile.accent==='#b7ff4a')d.profile.accent='#cfe0ff';
+ d.profile.extra=d.profile.extra||[];d.contact.extra=d.contact.extra||[];
+ d.custom=d.custom||{};
+ for(const k of Object.keys(d.custom))if(!safeId(k)||!d.sections[k])delete d.custom[k];
+ const keys=[...BUILTIN,...Object.keys(d.custom)];
+ d.order=[...new Set([...(d.order||[]),...keys])].filter(k=>keys.includes(k));
+ return d;
+}
+upgrade(S);
+function save(){
+ const d=clone(S);
+ d.gallery.forEach(g=>{if(g.blobId)delete g.src;else if(g.src&&g.src.startsWith('data:')&&SEED){g.embedded=true;delete g.src}});
+ if(SEED&&d.profile.portrait&&d.profile.portrait===SEED.profile.portrait){d.profile.portraitEmbedded=true;d.profile.portrait=''}
+ try{localStorage.setItem(KEY,JSON.stringify(d));$('#status').textContent='Saved in this browser ✓'}
+ catch{$('#status').textContent='⚠ Could not save: browser storage is full or blocked'}
+}
+
+/* media storage */
+function openDB(){return new Promise((ok,no)=>{const r=indexedDB.open('aravindPortfolioMedia',1);r.onupgradeneeded=()=>r.result.createObjectStore('media',{keyPath:'id',autoIncrement:true});r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
+async function store(mode,fn){const db=await openDB();return new Promise((ok,no)=>{const t=db.transaction('media',mode),r=fn(t.objectStore('media'));t.oncomplete=()=>{db.close();ok(r.result)};t.onerror=t.onabort=()=>{db.close();no(t.error)}})}
+const blobs={};
+async function loadMedia(){
+ if(!canEdit)return;
+ try{
+  const rows=await store('readonly',s=>s.getAll());
+  rows.forEach(r=>blobs[r.id]=r.blob);
+  if(!draft&&!SEED)rows.forEach(r=>S.gallery.push({id:'m'+r.id,blobId:r.id,title:r.name.replace(/\.[^.]+$/,''),album:r.type.startsWith('video/')?'Videography':'Photography',kind:r.type.startsWith('video/')?'video':'image'}));
+  S.gallery.forEach(g=>{if(g.blobId&&blobs[g.blobId])g.src=URL.createObjectURL(blobs[g.blobId])});
+ }catch(e){console.warn(e)}
+}
+
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function url(s){try{const u=new URL(s);return /^https?:$/.test(u.protocol)?esc(u.href):''}catch{return ''}}
+const list=s=>String(s||'').split(',').map(x=>x.trim()).filter(Boolean);
+const link=(u,t,cls='link')=>url(u)?`<a class="${cls}" href="${url(u)}" target="_blank" rel="noopener">${t} ↗</a>`:'';
+const empty=t=>`<div class="empty">${t}</div>`;
+const facts=x=>{const r=(x.extra||[]).filter(f=>f.value);return r.length?`<dl class="facts">${r.map(f=>`<div>${f.label?`<dt>${esc(f.label)}</dt>`:''}<dd>${url(f.value)?`<a href="${url(f.value)}" target="_blank" rel="noopener">${esc(f.value)}</a>`:esc(f.value)}</dd></div>`).join('')}</dl>`:''};
+const customBody=k=>`<div class="grid">${S.custom[k].map(c=>`<article class="card"><h3>${esc(c.title)}</h3><p>${esc(c.description)}</p>${facts(c)}${link(c.url,'Open link')}</article>`).join('')||empty('Details coming soon.')}</div>`;
+
+let album='All',layout='grid',shown=[],at=0;
+const albums=()=>[...new Set([...list(S.albums),...S.gallery.map(g=>g.album).filter(Boolean)])];
+
+const BODY={
+ about:()=>`<div class="grid"><div class="card"><h3>${esc(S.about.title)}</h3><p>${esc(S.about.text)}</p></div><div class="card"><div class="eyebrow">Education</div>${S.education.map(e=>`<h3>${esc(e.title)}</h3><p>${esc(e.detail)}</p>${facts(e)}`).join('')}</div></div>`,
+ experience:()=>{const groups=[];S.experience.forEach(r=>{let g=groups[groups.length-1];if(!g||g.company!==r.company)groups.push(g={company:r.company,roles:[]});g.roles.push(r)});
+  return `<div class="xp">${groups.map(g=>{const total=g.roles.map(r=>r.total).find(Boolean);return `<article class="card"><h3>${esc(g.company)}</h3>${total?`<p>${esc(total)}</p>`:''}<ol class="timeline">${g.roles.map(r=>`<li><h4>${esc(r.title)}${/present/i.test(r.dates||'')?' <span class="now">Present</span>':''}</h4>${r.type?`<div>${esc(r.type)}</div>`:''}<p>${esc(r.dates)}</p>${r.location?`<p>${esc(r.location)}</p>`:''}${r.description?`<p>${esc(r.description)}</p>`:''}${r.skills?`<div class="used">◇ ${esc(r.skills)}</div>`:''}${facts(r)}</li>`).join('')}</ol></article>`}).join('')||empty('Experience coming soon.')}</div>`},
+ skills:()=>`<div class="grid">${S.skills.map(k=>`<div class="card"><h3>${esc(k.title)}</h3><div class="pills">${list(k.items).map(i=>`<span class="pill">${esc(i)}</span>`).join('')}</div>${facts(k)}</div>`).join('')}</div>`,
+ projects:()=>`<div class="grid">${S.projects.map(p=>`<article class="card"><div class="eyebrow">${esc(p.tech)}</div><h3>${esc(p.title)}</h3><p>${esc(p.description)}</p>${facts(p)}${link(p.url,'View project')}</article>`).join('')||empty('Projects coming soon.')}</div>`,
+ certificates:()=>`<div class="grid">${S.certificates.map(c=>`<article class="card"><h3>${esc(c.title)}</h3><p>${esc([c.issuer,c.year].filter(Boolean).join(' · '))}</p>${facts(c)}${link(c.url,'View credential')}</article>`).join('')||empty('Certificates coming soon.')}</div>`,
+ gallery:()=>`<div class="toolbar"><div class="tabs" role="group" aria-label="Albums">${['All',...albums()].map(a=>`<button class="tab" data-album="${esc(a)}" aria-pressed="${a===album}">${esc(a)} · ${a==='All'?S.gallery.length:S.gallery.filter(g=>g.album===a).length}</button>`).join('')}</div><div class="tabs" role="group" aria-label="Layout">${[['grid','▦ Grid'],['masonry','▥ Masonry']].map(([v,t])=>`<button class="tab" data-layout="${v}" aria-pressed="${v===layout}">${t}</button>`).join('')}${canEdit?'<button class="small" data-add>＋ Upload</button>':''}</div></div><div id="shots"></div>`,
+ contact:()=>{const c=S.contact,mail=e=>`mailto:${esc(e)}`;return `<div class="card"><p>${esc(c.message)}</p><div class="row">${c.email?`<a class="btn primary" href="${mail(c.email)}">Email me</a>`:''}${link(c.linkedin,'LinkedIn','btn')}${link(c.instagram,'Instagram','btn')}${link(c.github,'GitHub','btn')}</div>${list(c.otherEmails).map(e=>`<div><a class="link" href="${mail(e)}">${esc(e)}</a></div>`).join('')}${facts(c)}</div>`}
+};
+
+function shots(){
+ const box=$('#shots');if(!box)return;
+ shown=S.gallery.filter(g=>g.src&&(album==='All'||g.album===album));
+ box.className=shown.length?'gallery '+(layout==='masonry'?'masonry':''):'';
+ box.innerHTML=shown.map((g,i)=>`<button class="tile" data-open="${i}" aria-label="Open ${esc(g.title||g.kind)}">${g.kind==='video'?`<video src="${esc(g.src)}#t=0.1" muted playsinline preload="metadata"></video><b>▶</b>`:`<img src="${esc(g.src)}" alt="${esc(g.title)}" loading="lazy">`}${g.title?`<span>${esc(g.title)}</span>`:''}</button>`).join('')||empty('New work coming soon.');
+}
+
+function render(){
+ const p=S.profile,on=S.order.map(k=>[k,S.sections[k]]).filter(([,v])=>v&&v.on);
+ if(album!=='All'&&!albums().includes(album))album='All';
+ document.documentElement.style.setProperty('--accent',p.accent);
+ document.title=p.name+' | Portfolio';
+ $('#brand').innerHTML=esc(p.name)+'<i>.</i>';
+ $('#nav').innerHTML=on.map(([k,v])=>`<a href="#${k}">${esc(v.label)}</a>`).join('');
+ $('#main').innerHTML=`<div class="wrap hero" id="home"><div><div class="eyebrow">${esc(p.role)}</div><h1>${esc(p.headline)}<br><em>${esc(p.highlight)}</em></h1><p class="muted">${esc(p.intro)}</p>${facts(p)}<div class="row">${S.sections.projects.on?'<a class="btn primary" href="#projects">Explore my work</a>':''}${S.sections.contact.on?'<a class="btn" href="#contact">Get in touch</a>':''}</div></div><div class="photo">${p.portrait?`<img src="${esc(p.portrait)}" alt="${esc(p.name)}">`:'<div class="orb"></div>'}</div></div>`+on.map(([k,v])=>`<section id="${k}"><div class="wrap"><div class="eyebrow">${esc(v.label)}</div><h2>${esc(v.title)}</h2>${BODY[k]?BODY[k]():customBody(k)}</div></section>`).join('');
+ $('#foot').textContent=`© ${new Date().getFullYear()} ${p.name}. Built with curiosity.`;
+ shots();spy();
+}
+
+/* highlight the section in view; light follows the pointer over glass */
+function spy(){let c='';document.querySelectorAll('main section').forEach(x=>{if(x.getBoundingClientRect().top<innerHeight*.4)c=x.id});document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('active',a.hash==='#'+c))}
+addEventListener('scroll',spy,{passive:true});
+document.addEventListener('pointermove',e=>{const c=e.target.closest?.('.card,.photo');if(!c)return;const r=c.getBoundingClientRect();c.style.setProperty('--x',e.clientX-r.left+'px');c.style.setProperty('--y',e.clientY-r.top+'px')},{passive:true});
+
+/* viewer */
+function show(i){at=(i+shown.length)%shown.length;const g=shown[at];$('#stage').innerHTML=g.kind==='video'?`<video src="${esc(g.src)}" controls autoplay playsinline></video>`:`<img src="${esc(g.src)}" alt="${esc(g.title)}">`;$('#caption').textContent=g.title||'';$('#count').textContent=`${at+1} / ${shown.length}`}
+$('#viewer').addEventListener('close',()=>$('#stage').innerHTML='');
+$('#viewer').addEventListener('click',e=>{const v=e.target.dataset.v;if(v==='close')$('#viewer').close();if(v==='prev')show(at-1);if(v==='next')show(at+1)});
+$('#viewer').addEventListener('keydown',e=>{if(e.key==='ArrowLeft')show(at-1);if(e.key==='ArrowRight')show(at+1)});
+let sx=null;
+$('#stage').addEventListener('touchstart',e=>sx=e.touches.length===1?e.touches[0].clientX:null,{passive:true});
+$('#stage').addEventListener('touchend',e=>{if(sx===null)return;const d=e.changedTouches[0].clientX-sx;if(Math.abs(d)>50)show(at+(d<0?1:-1))});
+
+$('#main').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.album!==undefined){album=b.dataset.album;render()}
+ if(b.dataset.layout){layout=b.dataset.layout;render()}
+ if(b.dataset.open!==undefined){$('#viewer').showModal();show(+b.dataset.open)}
+ if(b.hasAttribute('data-add'))$('#files').click();
+});
+$('#menu').onclick=()=>$('#menu').setAttribute('aria-expanded',$('#nav').classList.toggle('open'));
+$('#nav').onclick=()=>$('#nav').classList.remove('open');
+
+/* editor: F = [key,label,type] */
+const FORMS={
+ Profile:{path:'profile',f:[['name','Name'],['role','Professional title'],['headline','Headline'],['highlight','Highlighted word'],['intro','Introduction','area'],['accent','Accent colour','color']]},
+ About:{path:'about',f:[['title','Heading'],['text','Description','area']]},
+ Experience:{path:'experience',many:'role',f:[['company','Company / organisation'],['total','Total time there (fill in on one role)'],['title','Job title'],['type','Employment type'],['dates','Dates and duration'],['location','Location'],['description','Description','area'],['skills','Skills line']]},
+ Education:{path:'education',many:'education',f:[['title','School / college'],['detail','Course and years']]},
+ Skills:{path:'skills',many:'skill group',f:[['title','Group name'],['items','Skills (comma separated)','area']]},
+ Projects:{path:'projects',many:'project',f:[['title','Project name'],['description','Description','area'],['tech','Technologies'],['url','Link (https://…)']]},
+ Certificates:{path:'certificates',many:'certificate',f:[['title','Certificate / achievement'],['issuer','Issued by'],['year','Year'],['url','Credential link (https://…)']]},
+ Gallery:{path:'gallery',f:[['title','Caption'],['album','Album','album']]},
+ Contact:{path:'contact',f:[['message','Message','area'],['email','Main email'],['otherEmails','Other emails (comma separated)'],['linkedin','LinkedIn URL'],['instagram','Instagram URL'],['github','GitHub URL']]},
+ Sections:{path:'sections'}
+};
+let tab='Profile';
+const CUSTOM={many:'item',f:[['title','Title'],['description','Description','area'],['url','Link (https://…)']]};
+const form=t=>safeId(t)?{...CUSTOM,path:'custom.'+t}:FORMS[t];
+const at_=path=>path.split('.').reduce((o,k)=>o[k],S);
+const extras=(path,x)=>(x.extra||[]).map((f,i)=>`<div class="extra">${field(path+'.extra.'+i,['label','Field name'],f.label)}${field(path+'.extra.'+i,['value','Field value'],f.value)}<button class="small" data-act="delfield" data-path-of="${path}" data-i="${i}" aria-label="Delete field">✕</button></div>`).join('')+`<button class="small" data-act="addfield" data-path-of="${path}">＋ Add field</button>`;
+function field(path,[k,label,type],val){
+ const a=`data-path="${path}.${k}"`;
+ if(type==='area')return `<label>${label}<textarea ${a}>${esc(val)}</textarea></label>`;
+ if(type==='album')return `<label>${label}<select ${a}>${albums().map(x=>`<option ${x===val?'selected':''}>${esc(x)}</option>`).join('')}</select></label>`;
+ return `<label>${label}<input type="${type||'text'}" ${a} value="${esc(val)}"></label>`;
+}
+const moves=(p,i)=>`<div class="acts"><button class="small" data-act="up" data-list="${p}" data-i="${i}">↑ Move up</button><button class="small" data-act="down" data-list="${p}" data-i="${i}">↓ Move down</button><button class="small" data-act="del" data-list="${p}" data-i="${i}">✕ Delete</button></div>`;
+function panel(){
+ const tabs=[...Object.keys(FORMS).filter(t=>t!=='Sections'),...Object.keys(S.custom),'Sections'];
+ if(!tabs.includes(tab))tab='Profile';
+ $('#etabs').innerHTML=tabs.map(t=>`<button class="tab" data-tab="${t}" aria-pressed="${t===tab}">${safeId(t)?esc(S.sections[t].label||'New section'):t}</button>`).join('');
+ const F=form(tab),p=F.path;let h='';
+ if(tab==='Sections')h='<button class="btn primary" data-act="newsection">＋ Add a new section</button>'+S.order.map((k,i)=>{const v=S.sections[k];return `<fieldset><label><input type="checkbox" data-path="sections.${k}.on" ${v.on?'checked':''}> Show this section</label>${field('sections.'+k,['label','Menu name'],v.label)}${field('sections.'+k,['title','Section heading'],v.title)}<div class="acts"><button class="small" data-act="up" data-list="order" data-i="${i}">↑ Move up</button><button class="small" data-act="down" data-list="order" data-i="${i}">↓ Move down</button>${safeId(k)?`<button class="small" data-act="delsection" data-key="${k}">✕ Delete section</button>`:''}</div></fieldset>`}).join('')+'<p class="note">A backup is a file with your content and media. Use it to keep your work safe or move it to another device.</p><div class="acts"><button class="small" data-act="backup">⬇ Save backup</button><button class="small" data-act="restore">⬆ Restore backup</button><button class="small" data-act="reset">Discard my edits in this browser</button></div>';
+ else if(tab==='Gallery')h=`<label>Album tabs (comma separated)<input data-path="albums" value="${esc(S.albums)}"></label><div class="acts"><button class="small" data-act="upload">＋ Upload photos / videos</button></div><p class="note">New uploads go into the album currently selected in the gallery, or Photography / Videography when "All" is selected.</p>`+S.gallery.map((g,i)=>`<fieldset>${g.kind==='video'?`<video src="${esc(g.src)}" muted preload="metadata"></video>`:`<img src="${esc(g.src)}" alt="">`}${F.f.map(f=>field(p+'.'+i,f,g[f[0]])).join('')}${moves(p,i)}</fieldset>`).join('');
+ else if(F.many)h=at_(p).map((x,i)=>`<fieldset>${F.f.map(f=>field(p+'.'+i,f,x[f[0]])).join('')}${extras(p+'.'+i,x)}${moves(p,i)}</fieldset>`).join('')+`<button class="small" data-act="add">＋ Add ${F.many}</button>`;
+ else h=F.f.map(f=>field(p,f,S[p][f[0]])).join('')+(tab==='Profile'||tab==='Contact'?extras(p,S[p]):'')+(tab==='Profile'?`<div class="acts"><button class="small" data-act="portrait">${S.profile.portrait?'Change':'Add'} profile photo</button>${S.profile.portrait?'<button class="small" data-act="noportrait">Remove photo</button>':''}</div>`:'');
+ $('#panel').innerHTML=h;
+}
+$('#editBtn').hidden=!canEdit;
+$('#editBtn').onclick=()=>{panel();$('#editor').showModal()};
+$('#done').onclick=()=>$('#editor').close();
+$('#etabs').onclick=e=>{if(e.target.dataset.tab){tab=e.target.dataset.tab;panel()}};
+let timer;
+$('#panel').addEventListener('input',e=>{
+ const path=e.target.dataset.path;if(!path)return;
+ const keys=path.split('.'),last=keys.pop(),obj=keys.reduce((o,k)=>o[k],S);
+ obj[last]=e.target.type==='checkbox'?e.target.checked:e.target.value;save();clearTimeout(timer);timer=setTimeout(render,200);
+});
+$('#panel').addEventListener('click',async e=>{
+ const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act;
+ if(a==='upload')return $('#files').click();
+ if(a==='portrait')return $('#portrait').click();
+ if(a==='noportrait')S.profile.portrait='';
+ if(a==='reset'){if(confirm('Discard all text and layout edits saved in this browser?')){try{[KEY,'aravindSiteData','portfolioProjects','portfolioCertificates'].forEach(k=>localStorage.removeItem(k))}catch{}location.reload()}return}
+ if(a==='add')at_(form(tab).path).push(Object.fromEntries(form(tab).f.map(f=>[f[0],''])));
+ if(a==='addfield'){const o=at_(b.dataset.pathOf);(o.extra=o.extra||[]).push({label:'',value:''})}
+ if(a==='delfield')at_(b.dataset.pathOf).extra.splice(+b.dataset.i,1);
+ if(a==='newsection'){const k='x'+Date.now().toString(36);S.custom[k]=[];S.sections[k]={on:true,label:'New section',title:'New section'};S.order.splice(Math.max(0,S.order.indexOf('contact')),0,k);tab=k}
+ if(a==='delsection'){if(!confirm('Delete this section and everything in it?'))return;const k=b.dataset.key;delete S.custom[k];delete S.sections[k];S.order=S.order.filter(x=>x!==k)}
+ if(a==='backup')return backup();
+ if(a==='restore')return $('#backupFile').click();
+ if(b.dataset.list){
+  const arr=at_(b.dataset.list),i=+b.dataset.i;
+  if(a==='del'){if(!confirm('Delete this item?'))return;const [x]=arr.splice(i,1);if(x.blobId)try{await store('readwrite',s=>s.delete(x.blobId))}catch{}}
+  const j=a==='up'?i-1:a==='down'?i+1:-1;
+  if(j>=0&&j<arr.length)[arr[i],arr[j]]=[arr[j],arr[i]];
+ }
+ save();render();panel();
+});
+
+$('#files').onchange=async e=>{
+ for(const f of e.target.files){
+  const video=f.type.startsWith('video/');if(!video&&!f.type.startsWith('image/'))continue;
+  try{
+   const id=await store('readwrite',s=>s.add({name:f.name,type:f.type,blob:f,added:Date.now()}));
+   blobs[id]=f;
+   S.gallery.unshift({id:'m'+id+'-'+Date.now(),blobId:id,src:URL.createObjectURL(f),title:'',kind:video?'video':'image',album:album!=='All'?album:video?'Videography':'Photography'});
+  }catch{alert('Could not save '+f.name+'. Browser storage may be full or blocked.')}
+ }
+ e.target.value='';save();render();if($('#editor').open)panel();
+};
+
+const toData=b=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=()=>no(r.error);r.readAsDataURL(b)});
+/* resize to a sharp web size so the published file stays light */
+async function shrink(blob,max){
+ if(/gif|svg/.test(blob.type))return toData(blob);
+ const u=URL.createObjectURL(blob),im=new Image();
+ try{im.src=u;await im.decode();const k=Math.min(1,max/Math.max(im.width,im.height)),c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);return c.toDataURL('image/webp',.9)}
+ finally{URL.revokeObjectURL(u)}
+}
+$('#portrait').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{S.profile.portrait=await shrink(f,1200);save();render();panel()}catch{alert('That photo format could not be read. Try JPG or PNG.')}e.target.value=''};
+
+async function buildPublished(){
+ const out=clone(S),skipped=[];let videoBytes=0;const keep=[];
+ for(const g of out.gallery){
+  delete g.embedded;
+  if(g.blobId){
+   const b=blobs[g.blobId];
+   if(!b){skipped.push(g.title||'a missing file');continue}
+   if(g.kind==='video'){if(videoBytes+b.size>25e6){skipped.push(g.title||'a large video');continue}videoBytes+=b.size;g.src=await toData(b)}
+   else try{g.src=await shrink(b,2000)}catch{skipped.push(g.title||'an unreadable photo');continue}
+   delete g.blobId;
+  }
+  keep.push(g);
+ }
+ out.gallery=keep;delete out.profile.portraitEmbedded;
+ const json=JSON.stringify(out).replace(/</g,'\\u003c');
+ const html=PRISTINE.replace(/(<script type="application\/json" id="seed">)[\s\S]*?(<\/script>)/,(m,a,z)=>a+json+z);
+ return {html,skipped,data:out};
+}
+function download(text,type,name){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+async function backup(){
+ try{const {data,skipped}=await buildPublished();download(JSON.stringify(data),'application/json','portfolio-backup.json');$('#status').textContent='Backup saved ✓';
+  if(skipped.length)alert('Not in the backup, so keep the originals: '+skipped.join(', '))}
+ catch{$('#status').textContent='⚠ Backup failed'}
+}
+$('#backupFile').onchange=async e=>{
+ const f=e.target.files[0];e.target.value='';if(!f)return;
+ try{
+  const d=JSON.parse(await f.text());
+  if(!d.profile||!d.sections||!d.contact||!['education','skills','projects','certificates','gallery'].every(k=>Array.isArray(d[k])))throw 0;
+  if(!confirm('Replace the current content with this backup?'))return;
+  for(const g of d.gallery)if(g.src&&g.src.startsWith('data:')){
+   const blob=await (await fetch(g.src)).blob(),id=await store('readwrite',s=>s.add({name:g.title||g.kind,type:blob.type,blob,added:Date.now()}));
+   blobs[id]=blob;g.blobId=id;g.src=URL.createObjectURL(blob);
+  }
+  S=upgrade(d);save();render();panel();
+ }catch{alert('That file could not be restored. Choose a portfolio-backup.json file.')}
+};
+$('#publish').onclick=async()=>{
+ $('#status').textContent='Preparing file…';
+ try{
+  const {html,skipped}=await buildPublished();
+  download(html,'text/html','index.html');
+  $('#status').textContent='index.html created ✓';
+  if(skipped.length)alert('Left out of the download (videos are limited to 25 MB in total): '+skipped.join(', '));
+ }catch(err){console.error(err);$('#status').textContent='⚠ Download failed'}
+};
+
+render();
+loadMedia().then(render);
+</script></body></html>
