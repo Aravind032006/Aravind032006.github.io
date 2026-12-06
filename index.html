@@ -337,7 +337,8 @@ window.__intro=async function(){
 
  /* which of my photos and videos go on the ribbon: a few videos spread among the photos */
  function pick(){
-  const all=[...S.gallery,...EXT].filter(g=>g&&(g.src||g.thumb));
+  const BAD=window.__bad||(window.__bad=new Set()),mob=matchMedia('(pointer:coarse)').matches||innerWidth<760;
+  const all=[...S.gallery,...EXT].filter(g=>g&&(g.src||g.thumb)&&!BAD.has(g.src)&&!BAD.has(g.thumb)&&!(mob&&g.kind==='video'));
   const nonP=all.filter(g=>g.space!=='personal'); /* never the Personal photos */
   const proImgs=nonP.filter(g=>g.space==='pro'&&g.kind!=='video'); /* professional photos only */
   const pool=proImgs.length>=4?proImgs:nonP;
@@ -349,6 +350,11 @@ window.__intro=async function(){
   }
   return order;
  }
+ /* drop files that do not load (missing on the host) so no card is ever blank */
+ await new Promise(res=>{const BAD=window.__bad||(window.__bad=new Set()),c=[...S.gallery,...EXT].filter(g=>g&&g.space!=='personal'&&g.kind!=='video'&&(g.thumb||g.src));
+  const s=Array.from({length:Math.min(40,c.length)},(_,i)=>c[Math.floor(i*c.length/Math.min(40,c.length))]);let n=s.length;if(!n)return res();
+  const done=()=>{if(--n<=0)res()};setTimeout(res,5000);
+  s.forEach(g=>{const u=g.thumb||g.src,im=new Image();im.onload=done;im.onerror=()=>{BAD.add(g.src);BAD.add(g.thumb);done()};im.src=u})});
  let items=pick();if(!items.length)return;
  window.__introOn=true;
 
@@ -510,7 +516,7 @@ void main(){
    if(isVid){
     v=document.createElement('video');Object.assign(v,{muted:true,loop:true,playsInline:true,preload:'auto',src:g.src});v.setAttribute('playsinline','');
     tex=new T.VideoTexture(v);
-   }else tex=new T.TextureLoader().load(g.src||g.thumb,t=>setCover(c,t.image.width,t.image.height),undefined,()=>{});
+   }else tex=new T.TextureLoader().load(mobile?(g.thumb||g.src):(g.src||g.thumb),t=>setCover(c,t.image.width,t.image.height),undefined,()=>{(window.__bad=window.__bad||new Set()).add(g.src);clearTimeout(window.__rb);window.__rb=setTimeout(()=>{const n=pick();if(n.length){curSig=sig(n);buildCards(n)}},60)});
    tex.colorSpace=T.NoColorSpace;tex.minFilter=T.LinearFilter;tex.magFilter=T.LinearFilter;tex.generateMipmaps=false;
    const geo=new T.PlaneGeometry(1,1,NX,NY);
    const mat=new T.ShaderMaterial({vertexShader:vs,fragmentShader:fs,transparent:true,side:T.DoubleSide,
@@ -698,6 +704,7 @@ window.__sound=function(){
 </script>
 <script id="fx2">
 /* Boost layer: loader, Atrium-style marquee archive, Kai Renn dock, scrambling headings, marquee band. Everything is created at runtime. */
+document.addEventListener('error',e=>{const i=e.target;if(i&&i.tagName==='IMG'){(window.__bad=window.__bad||new Set()).add(i.getAttribute('src'));const t=i.closest('.tile');if(t)t.style.display='none'}},true);
 window.__loader=function(){
  if(matchMedia('(prefers-reduced-motion:reduce)').matches||document.getElementById('ldr'))return;
  const d=document.createElement('div');d.id='ldr';d.setAttribute('aria-hidden','true');
@@ -711,18 +718,19 @@ window.__loader=function(){
   if(n<100)requestAnimationFrame(step);else{clearInterval(iv);setTimeout(()=>{d.classList.add('out');document.documentElement.style.overflow='';window.__sfx&&__sfx.chime();setTimeout(()=>d.remove(),900)},350)}})(t0);
  setTimeout(()=>{document.documentElement.style.overflow='';d.remove()},6000);
 };
-window.__boost=function(){
+window.__boost=async function(){
+ await new Promise(res=>{const B=window.__bad||(window.__bad=new Set()),c=[...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.thumb||g.src)&&!B.has(g.thumb)),k=Math.min(48,c.length);let n=k;if(!n)return res();setTimeout(res,5000);const d=()=>{if(--n<=0)res()};for(let i=0;i<k;i++){const g=c[Math.floor(i*c.length/k)],im=new Image();im.onload=d;im.onerror=()=>{B.add(g.src);B.add(g.thumb);d()};im.src=g.thumb||g.src}});
  const RM=matchMedia('(prefers-reduced-motion:reduce)').matches;
  const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
  /* ---- Atrium-style archive: three columns that never stop, photos and colour blocks ---- */
  function archive(){
   const old=document.getElementById('archive');
-  const pics=[...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.thumb||g.src)).map(g=>g.thumb||g.src);
+  const pics=proPics().map(g=>g.src);
   if(old&&old.dataset.n==String(pics.length))return;
   if(old)old.remove();
   if(pics.length<3)return;
   const cols=[0,1,2].map(c=>{const mine=pics.filter((_,i)=>i%3===c).slice(0,6);const blocks=['red','yellow','blue','cream','dark'];
-   const cells=[];mine.forEach((p,i)=>{cells.push(`<div class="cell ph"><img src="${esc(p)}" alt="" loading="lazy"></div>`);if(i%2===0)cells.push(`<div class="cell ${blocks[(i+c*2)%5]}"></div>`)});
+   const cells=[];mine.forEach((p,i)=>{cells.push(`<div class="cell ph"><img src="${esc(p)}" alt=""></div>`);if(i%2===0)cells.push(`<div class="cell ${blocks[(i+c*2)%5]}"></div>`)});
    const h=cells.join('');return `<div class="mcol ${c===1?'up':''}"><div class="mtrack">${h}${h}</div></div>`}).join('');
   const s=document.createElement('section');s.id='archive';s.dataset.n=pics.length;
   s.innerHTML=`<div class="wrap"><div class="eyebrow">Archive</div><h2>An archive of <em>light</em></h2></div><div class="mwin" aria-hidden="true">${cols}</div>`;
@@ -765,7 +773,7 @@ window.__boost=function(){
  }
 
  /* ---- Vektor-style curved photo strip + Ombry-style 3D ring of prints ---- */
- function proPics(){return [...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.thumb||g.src)).map(g=>({src:g.thumb||g.src,t:g.title||''}))}
+ function proPics(){const B=window.__bad||new Set();return [...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.thumb||g.src)&&!B.has(g.src)&&!B.has(g.thumb)).map(g=>({src:g.thumb||g.src,t:g.title||''}))}
  function fill(a,n){const o=[];for(let i=0;a.length&&i<n;i++)o.push(a[i%a.length]);return o}
  function gal3d(){
   const pics=proPics(),key=String(pics.length);
@@ -777,7 +785,7 @@ window.__boost=function(){
   /* strip */
   const st=fill(pics,Math.max(10,Math.min(16,pics.length)));
   const s=document.createElement('section');s.id='strip';s.dataset.n=key;
-  s.innerHTML=`<div class="stick"><div class="wrap"><div class="eyebrow">Photo strip</div><h2>Frames on a <em>curve</em></h2></div><div class="strip">${st.map((p,i)=>`<figure class="stile"><img src="${esc(p.src)}" alt="" loading="lazy"><figcaption>${esc(p.t||'Frame '+String(i+1).padStart(2,'0'))}</figcaption></figure>`).join('')}</div><div class="srule" aria-hidden="true"><i></i></div></div>`;
+  s.innerHTML=`<div class="stick"><div class="wrap"><div class="eyebrow">Photo strip</div><h2>Frames on a <em>curve</em></h2></div><div class="strip">${st.map((p,i)=>`<figure class="stile"><img src="${esc(p.src)}" alt=""><figcaption>${esc(p.t||'Frame '+String(i+1).padStart(2,'0'))}</figcaption></figure>`).join('')}</div><div class="srule" aria-hidden="true"><i></i></div></div>`;
   arch.before(s);
   const strip=s.querySelector('.strip'),tiles=[...s.querySelectorAll('.stile')],rule=s.querySelector('.srule i');let act=-1;
   (function loop(){if(!s.isConnected)return;requestAnimationFrame(loop);
@@ -793,7 +801,7 @@ window.__boost=function(){
   /* ring */
   const N=Math.max(8,Math.min(14,pics.length*2)),rp=fill(pics,N);
   const sec=document.createElement('section');sec.id='ring';sec.dataset.n=key;
-  sec.innerHTML=`<div class="wrap"><div class="eyebrow">Prints</div><h2>The <em>ring</em></h2><p class="muted">Drag to spin.</p></div><div class="rwrap"><div class="rng">${rp.map(p=>`<div class="rc"><img src="${esc(p.src)}" alt="" loading="lazy" draggable="false"></div>`).join('')}</div></div>`;
+  sec.innerHTML=`<div class="wrap"><div class="eyebrow">Prints</div><h2>The <em>ring</em></h2><p class="muted">Drag to spin.</p></div><div class="rwrap"><div class="rng">${rp.map(p=>`<div class="rc"><img src="${esc(p.src)}" alt="" draggable="false"></div>`).join('')}</div></div>`;
   arch.before(sec);deck(pics.map(p=>p),arch);
   const rng=sec.querySelector('.rng'),cards=[...sec.querySelectorAll('.rc')],wrap=sec.querySelector('.rwrap');
   const W=Math.max(130,Math.min(220,innerWidth*.18)),R=Math.round(W*.5/Math.tan(Math.PI/N))+34;
@@ -842,7 +850,7 @@ window.__boost=function(){
 
  /* ---- photo hero: two panels part to uncover one of my photographs, the title opens ---- */
  function phero(){
-  const all=[...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.src||g.thumb));
+  const B=window.__bad||new Set(),all=[...S.gallery,...EXT].filter(g=>g&&g.space==='pro'&&g.kind!=='video'&&(g.src||g.thumb)&&!B.has(g.src)&&!B.has(g.thumb));
   const old=document.getElementById('phero');
   if(!all.length){old&&old.remove();return}
   const pick=all[Math.floor(all.length/2)],src=pick.src||pick.thumb;
